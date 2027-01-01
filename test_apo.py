@@ -1,5 +1,6 @@
 """Проверка установки и отката на временной папке. Настоящий конфиг не используется: python test_apo.py"""
 import json, os, tempfile, unittest
+from unittest import mock
 import apo
 from apo import Apo, OWN, wrap, unwrap
 from engine import Problem
@@ -100,6 +101,18 @@ class Stash(unittest.TestCase):
         a.texts['a1'] = t; a.do_save(dict(name='Э', fx=['echo']), 'a1'); self.assertEqual(w(), []); a.do_restore(G, 'Э'); self.assertEqual(len(w()), 6); self.assertEqual(a.do_current(G)['chain'], ['Отзвук'])
         a.do_remove(); self.assertEqual(w(), []); a.do_undo(); self.assertEqual(len(w()), 6)                        # вернули пресет: вернулись и файлы
 
+    def test_voice_plugin(self):
+        import engine as e; self.start(b'Preamp: -3 dB'); a = self.a; a.apo.plugins = d = os.path.join(self.t.name, 'p'); os.mkdir(d); t = '# x\n' + '\n'.join(e.FX['ogre'][1]) + '\n'
+        a.texts['a1'] = t; a.do_install(G, 'a1', 'Огр'); self.assertEqual(os.listdir(d), [])     # проверочный режим настоящую папку APO не трогает
+        a.test_config = False; a.do_install(G, 'a1', 'Огр'); self.assertEqual(os.listdir(d), [e.VOICE_DLL]); self.assertEqual(a.do_current(G)['chain'], ['Высота голоса', 'Эквалайзер'])
+        os.remove(os.path.join(d, e.VOICE_DLL)); s = [a.apo.read(n) for n in ('config.txt', OWN)]
+        with mock.patch.object(self.app, 'put_voice', side_effect=PermissionError), mock.patch.object(self.app.ctypes, 'windll') as w:          # права не дали: в APO ничего не меняется
+            w.shell32.ShellExecuteW.return_value = 5; self.assertRaises(Problem, a.do_install, G, 'a1', 'Огр')
+        self.assertEqual([a.apo.read(n) for n in ('config.txt', OWN)], s)
+    def test_quit_while_recording(self):
+        self.start(b'Preamp: -3 dB')
+        with self.a.busy: self.assertRaises(Problem, self.a.do_quit); self.assertFalse(self.a.quit); self.a.do_quit(force=True); self.assertTrue(self.a.quit)
+
 
 class Preset(unittest.TestCase):
     def test_fx(self):
@@ -107,6 +120,9 @@ class Preset(unittest.TestCase):
         self.assertEqual(c('echo', 'bass', 'нет', 5), ['bass', 'echo']); self.assertEqual(c('phone', 'walkie'), ['walkie']); self.assertEqual(e.clean_preset(dict(fx='echo'))['fx'], [])
         for i in e.FX: p = e.clean_preset(dict(fx=[i])); l = e.eq_lines(p) + e.space_lines(p); self.assertEqual(len(e.stages('\n'.join(l))), len(l))
         self.assertRaises(e.Problem, e.stages, 'Convolution: other.wav')
+    def test_voice_order(self):
+        import engine as e; p = e.clean_preset(dict(fx=['phone', 'troll', 'ogre', 'bass'])); self.assertEqual(p['fx'], ['bass', 'ogre', 'phone']); l = e.eq_lines(p)     # сначала тембр, потом высота, потом телефон
+        self.assertLess(l.index(e.FX['bass'][1][0]), l.index(e.FX['ogre'][1][0])); self.assertLess(l.index(e.FX['ogre'][1][0]), l.index(e.FX['phone'][1][0]))
     def test_lines(self):
         import engine as e; f = lambda **k: e.eq_lines(e.clean_preset(dict(hp=False, **k)))
         self.assertEqual(f(), []); self.assertEqual(f(gains=dict(mid=1), tilt=5)[2], 'Filter: ON PK Fc 1200 Hz Gain 3 dB Q 0.9'); self.assertEqual(f(hum=True, humf=320, humg=4), ['Filter: ON PK Fc 320 Hz Gain -4 dB Q 1.2'])

@@ -11,8 +11,11 @@ LoudMax (LoudMax64.dll)
 Microsoft Visual C++ Redistributable
   В установщик не входит: скачивается с сайта Microsoft, если его нет на компьютере.
 
-Python, NumPy, PyInstaller
-  https://www.python.org, https://numpy.org, https://pyinstaller.org
+Python, NumPy, PyInstaller, pywebview, Python.NET
+  https://www.python.org, https://numpy.org, https://pyinstaller.org, https://pywebview.flowrl.com, https://pythonnet.github.io
+
+Microsoft Edge WebView2
+  Окно программы. Часть Windows; если её нет, установщик скачивает WebView2 с сайта Microsoft.
 
 EqualizerAPO
   Ставится отдельно: https://sourceforge.net/projects/equalizerapo/

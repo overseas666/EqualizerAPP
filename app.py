@@ -1,8 +1,8 @@
 """EqualizerAPP: подбор звука микрофона для EqualizerAPO. Запуск: python app.py
 
-Локальный сервер только для этого компьютера + страница в браузере. Голос никуда не отправляется.
+Своё окно (WebView2, часть Windows), внутри страница с локального сервера. Голос никуда не отправляется.
 """
-import argparse, glob, json, os, queue, re, secrets, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
+import argparse, ctypes, glob, json, os, queue, re, secrets, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import apo, engine, mic, update
@@ -85,7 +85,7 @@ class App:
         try: self.recovered = self.apo.ok and self.apo.recover()
         except Problem as e: self.start_error = str(e)
         self.engine = Pool(self.apo.plugins, self.tmp, self.log); self.presets_file = os.path.join(data, 'presets.json')
-        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.seen = time.monotonic(); self.busy = threading.Lock(); self.quit = False; self.polled = False; self.new = None
+        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.busy = threading.Lock(); self.quit = False; self.new = None; self.window = None
 
     def mic_name(self, guid):
         n = next((d['name'] for d in mic.devices() if d['guid'] == guid), None)
@@ -130,7 +130,7 @@ class App:
             finally: self.busy.release()
         threading.Thread(target=go).start(); return {}
 
-    def tick(self, t, lev): self.rec = dict(state='recording', t=t, level=lev); self.seen = time.monotonic()
+    def tick(self, t, lev): self.rec = dict(state='recording', t=t, level=lev)
 
     def do_record(self, guid, seconds=25):
         self.mic_name(guid); seconds = min(60, max(5, float(seconds)))
@@ -213,9 +213,21 @@ class App:
         return r
 
     def sounds(self, text):
-        """Эху и залу нужны файлы отзвука рядом с config.txt. Кладём их раньше, чем пресет."""
+        """Эху и залу нужны файлы отзвука рядом с config.txt, голосам огра и тролля свой плагин. Кладём их раньше, чем пресет."""
+        if engine.VOICE_DLL in text and not self.test_config and not os.path.exists(os.path.join(self.apo.plugins, engine.VOICE_DLL)): self.voice()
         for n in engine.impulses(text):
             if not all(os.path.exists(self.apo.path(f'EqualizerAPP_{n}_{sr}.wav')) for sr in engine.RATES): engine.write_impulse(self.apo.dir, n)
+
+    def voice(self):
+        """Обычно плагин кладёт установщик. Если его нет, копируем сами, а в закрытую папку через запрос прав администратора."""
+        try: return put_voice(self.apo.plugins)
+        except PermissionError: pass
+        except OSError as e: raise Problem(f'Не получилось поставить плагин высоты голоса: {e}')
+        if ctypes.windll.shell32.ShellExecuteW(None, 'runas', sys.executable, ('' if FROZEN else f'"{os.path.abspath(__file__)}" ') + '--put-voice', None, 0) > 32:
+            for _ in range(60):
+                if os.path.exists(os.path.join(self.apo.plugins, engine.VOICE_DLL)): return
+                time.sleep(.25)
+        raise Problem('Для этого голоса нужно один раз положить плагин в папку EqualizerAPO. Попробуй ещё раз и нажми «Да», когда Windows спросит разрешение')
 
     def titled(self, id, name):
         if id not in self.texts: raise Problem('Звук ещё готовится, попробуй через секунду')
@@ -255,7 +267,17 @@ class App:
         if not self.new: raise Problem('Новой версии нет')
         update.launch(update.download(self.new)); return dict(version=VERSION)     # дальше установщик сам закроет программу и откроет новую
 
-    def do_quit(self): self.idle(); self.quit = True; return {}
+    def do_quit(self, force=False):
+        """force: окно закрывает сам человек, запись можно прервать. Без него просят установщик и новая копия программы."""
+        if not force: self.idle()
+        self.quit = True; return {}
+
+    def do_show(self):
+        """Программу запустили второй раз: показываем окно, которое уже открыто."""
+        if not self.window: raise Problem('Окна нет')
+        u, h = ctypes.windll.user32, ctypes.c_void_p(self.window.native.Handle.ToInt64())
+        if u.IsIconic(h): u.ShowWindow(h, 9)
+        u.SetForegroundWindow(h); return {}
 
     def close(self):
         self.stop.set()
@@ -263,9 +285,14 @@ class App:
         self.engine.close(); self.log.close(); shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def handler(app, port):
+def put_voice(plugins):
+    """Сначала рядом, потом на место: недописанный файл служба звука не увидит."""
+    p = os.path.join(plugins, engine.VOICE_DLL); shutil.copyfile(engine.VOICE_FILE, p + '.tmp'); os.replace(p + '.tmp', p)
+
+
+def handler(app, port, window):
     hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
-    with open(os.path.join(HERE, 'web', 'index.html'), encoding='utf-8') as f: page = f.read().replace('__TOKEN__', TOKEN).encode()     # одна версия со страницей
+    with open(os.path.join(HERE, 'web', 'index.html'), encoding='utf-8') as f: page = f.read().replace('__TOKEN__', TOKEN).replace('__WINDOW__', json.dumps(window)).encode()     # одна версия со страницей
 
     class H(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -273,14 +300,16 @@ def handler(app, port):
 
         def out(self, code, body, kind='application/json; charset=utf-8'):
             if not isinstance(body, bytes): body = json.dumps(body, ensure_ascii=False).encode()
-            self.send_response(code); self.send_header('Content-Type', kind); self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Frame-Options', 'DENY'); self.end_headers(); self.wfile.write(body)
+            try:
+                self.send_response(code); self.send_header('Content-Type', kind); self.send_header('Content-Length', str(len(body))); self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Frame-Options', 'DENY'); self.end_headers(); self.wfile.write(body)
+            except ConnectionError: self.close_connection = True          # окно закрыли раньше, чем был готов ответ
 
         def do_GET(self):
             if self.headers.get('Host') not in hosts: return self.out(403, {})
             if self.path == '/':
                 return self.out(200, page, 'text/html; charset=utf-8')
-            if self.path == '/ping': app.polled = True; return self.out(200, app.do_ping())
+            if self.path == '/ping': return self.out(200, app.do_ping())
             if m := re.fullmatch(r'/audio/([abc]\d+)\.wav', self.path):
                 try:
                     with open(os.path.join(app.tmp, m[1] + '.wav'), 'rb') as f: return self.out(200, f.read(), 'audio/wav')
@@ -289,8 +318,8 @@ def handler(app, port):
 
         def do_POST(self):
             n = int(self.headers.get('Content-Length') or 0)
-            if self.headers.get('Host') not in hosts or self.headers.get('X-Token') != TOKEN or n > MAX_UPLOAD: self.close_connection = True; return self.out(403, dict(error='Страница устарела. Обнови её'))
-            body = self.rfile.read(n); app.seen = time.monotonic(); cmd = self.path[5:] if self.path.startswith('/api/') else ''
+            if self.headers.get('Host') not in hosts or self.headers.get('X-Token') != TOKEN or n > MAX_UPLOAD: self.close_connection = True; return self.out(403, dict(error='Окно устарело. Закрой программу и открой снова'))
+            body = self.rfile.read(n); cmd = self.path[5:] if self.path.startswith('/api/') else ''
             try:
                 if cmd == 'upload':
                     x = np.frombuffer(body, '<f4').reshape(-1, 2)
@@ -305,7 +334,7 @@ def handler(app, port):
 
 
 def fail(text):
-    import ctypes; ctypes.windll.user32.MessageBoxW(None, text, 'EqualizerAPP', 0x10)
+    ctypes.windll.user32.MessageBoxW(None, text, 'EqualizerAPP', 0x10)
 
 
 def stop_old(port):
@@ -327,10 +356,20 @@ def ask(port, u, body=None, token=''):
     q = urllib.request.Request(f'http://127.0.0.1:{port}/{u}', data=body, headers={'X-Token': token}); return urllib.request.urlopen(q, timeout=5).read().decode()
 
 
+def token_of(port): return re.search(r"TOKEN='(\w+)'", ask(port, ''))[1]
+
+
+def show_old(port):
+    """Поднимаем окно запущенной программы. Передний план ей уступает тот, кого только что запустил человек, то есть мы."""
+    ctypes.windll.user32.AllowSetForegroundWindow(-1)
+    try: ask(port, 'api/show', b'{}', token_of(port)); return True
+    except (OSError, ValueError, TypeError): return False
+
+
 def close_old(port):
     """Просим запущенную программу закрыться. False: идёт запись, мешать нельзя."""
     try:
-        token = re.search(r"TOKEN='(\w+)'", ask(port, ''))[1]
+        token = token_of(port)
         if json.loads(ask(port, 'api/record_status', b'{}', token))['state'] in ('prepare', 'recording', 'analyse'): return False
         try: ask(port, 'api/quit', b'{}', token)
         except urllib.error.HTTPError:
@@ -345,12 +384,49 @@ def replace_old(port):
     p = running(port); return bool(p) and (p.get('version') == VERSION or not close_old(port))
 
 
+def has_webview():
+    """Окно рисует Microsoft Edge WebView2. В Windows 11 он есть всегда, в Windows 10 почти всегда, иначе его ставит установщик."""
+    import winreg
+    for root, path in ((winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node'), (winreg.HKEY_CURRENT_USER, 'Software')):
+        try:
+            with winreg.OpenKey(root, path + r'\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') as k:
+                if winreg.QueryValueEx(k, 'pv')[0] not in ('', '0.0.0.0'): return True
+        except OSError: pass
+    return False
+
+
+def show_window(app, url):
+    """Держит окно открытым, пока его не закроют. Вызывать только из главного потока."""
+    import webview
+    u = ctypes.windll.user32; k = u.GetDpiForSystem() / 96; asked = [0.]
+    if not FROZEN: ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('overseas666.EqualizerAPP')     # иначе на панели задач будет значок Python
+    w = app.window = webview.create_window('EqualizerAPP', url, width=min(1600, int(u.GetSystemMetrics(16) / k)), height=min(1000, int(u.GetSystemMetrics(17) / k)), min_size=(760, 560), background_color='#080808')
+
+    def leave():
+        try: w.evaluate_js('leave()')                             # страница спросит про несохранённое и сама попросит закрыться
+        except Exception as e: print(repr(e), file=app.log, flush=True); app.quit = True
+
+    def closing():
+        # Windows выключается или страница не отвечает и крестик нажали дважды: закрываемся без вопросов
+        if app.quit or u.GetSystemMetrics(0x2000) or time.monotonic() - asked[0] < 3: app.quit = True; return None
+        asked[0] = time.monotonic(); threading.Thread(target=leave, daemon=True).start(); return False
+
+    def watch():
+        while not app.quit: time.sleep(.1)
+        time.sleep(.2)                                            # ответ на просьбу закрыться должен дойти
+        if webview.windows: w.destroy()
+    w.events.closing += closing
+    try: webview.start(watch, gui='edgechromium', private_mode=False, storage_path=os.path.join(app.data, 'window'), icon=None if FROZEN else os.path.join(HERE, 'installer', 'icon.ico'))
+    finally: app.quit = True
+
+
 def main():
     if sys.argv[1:2] == ['--worker']: return engine.main(*sys.argv[2:5])
     ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=PORT); ap.add_argument('--config-dir', help='папка с копией конфига, для проверки'); ap.add_argument('--data', default=os.path.join(os.path.expanduser('~'), 'EqualizerAPP'))
-    ap.add_argument('--no-browser', action='store_true'); ap.add_argument('--updated', action='store_true', help='запуск сразу после обновления')
+    ap.add_argument('--no-window', action='store_true', help='только сервер, страница открывается в браузере: для проверки'); ap.add_argument('--put-voice', action='store_true', help='положить плагин высоты голоса в APO')
     ap.add_argument('--quit', action='store_true', help='закрыть запущенную программу'); ap.add_argument('--uninstall', action='store_true', help='закрыть программу и убрать её из APO')
     a = ap.parse_args(); url = f'http://127.0.0.1:{a.port}/'
+    if a.put_voice: return put_voice(os.path.join(apo.reg('InstallPath'), 'VSTPlugins'))
     if a.quit or a.uninstall:                                     # так программу вызывает установщик
         ok = not running(a.port) or close_old(a.port); time.sleep(2)     # звуковым процессам нужно время, чтобы отпустить файлы
         if a.uninstall and ok:
@@ -358,23 +434,20 @@ def main():
             except (Problem, OSError): pass                       # в APO ничего нашего нет
         sys.exit(0 if ok else 1)
     if replace_old(a.port):
-        if not a.no_browser: webbrowser.open(url)
+        if not a.no_window and not show_old(a.port): fail('Программа уже запущена и сейчас записывает голос. Дождись конца записи и открой её снова.')
         return
+    if not a.no_window and not has_webview(): return fail('Для окна программы нужен Microsoft Edge WebView2. Запусти установщик EqualizerAPP ещё раз или поставь WebView2 с сайта Microsoft.')
     ThreadingHTTPServer.allow_reuse_address = False; ThreadingHTTPServer.daemon_threads = True
     try: srv = ThreadingHTTPServer(('127.0.0.1', a.port), BaseHTTPRequestHandler)
     except OSError: return fail(f'Порт {a.port} занят другой программой. Закрой её или перезагрузи компьютер.')
     try: app = App(a.data, a.config_dir)
     except OSError as e: return fail(f'Не получилось запуститься: {e}')
     if sys.stderr is None: sys.stderr = app.log                   # запуск без консоли
-    srv.RequestHandlerClass = handler(app, a.port)
+    srv.RequestHandlerClass = handler(app, a.port, not a.no_window)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    if a.updated:                                                 # старая страница ждёт нас и обновится сама, вторая вкладка не нужна
-        for _ in range(20):
-            if app.polled: break
-            time.sleep(.5)
-    if not a.no_browser and not app.polled: webbrowser.open(url)
     try:
-        while not app.quit and (a.no_browser or time.monotonic() - app.seen < 300): time.sleep(.5)     # страницу закрыли: через 5 минут выключаемся
+        if not a.no_window: show_window(app, url)
+        while not app.quit: time.sleep(.5)
     except KeyboardInterrupt: pass
     finally: srv.shutdown(); app.close()
 

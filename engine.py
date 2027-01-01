@@ -6,7 +6,8 @@ import base64, ctypes as c, functools, json, os, re, shlex, sys, wave
 import numpy as np
 
 SR, BLOCK = 48000, 480
-NOISE_DLL, LIMIT_DLL = 'rnnoise_stereo.dll', 'LoudMax64.dll'
+NOISE_DLL, LIMIT_DLL, VOICE_DLL = 'rnnoise_stereo.dll', 'LoudMax64.dll', 'EqualizerAPP_voice1.dll'
+VOICE_FILE = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__))), 'voice', VOICE_DLL)     # свой плагин высоты голоса, исходник в voice/voice.c
 LIMIT_LINE = f'VSTPlugin: Library {LIMIT_DLL} Thresh 1 Output 0.9675'   # потолок -1 дБ
 db = lambda v: 20 * np.log10(np.maximum(v, 1e-9))
 
@@ -33,6 +34,7 @@ _cb = CB(lambda e, op, i, v, p, o: {1: 2400, 16: SR, 17: BLOCK}.get(op, 0))
 class Vst:
     def __init__(self, folder, name):
         path = name if os.path.isabs(name) else os.path.join(folder, name)
+        if name == VOICE_DLL and not os.path.exists(path): path = VOICE_FILE     # послушать можно и до установки в APO
         if not os.path.exists(path): raise Problem(f'Не найден плагин {name}')
         try: self.dll = c.WinDLL(path)
         except OSError: raise Problem(f'Плагин {name} не загружается. Возможно, он 32-битный или повреждён')
@@ -195,6 +197,8 @@ LP2 = lambda f: [f'Filter: ON LPQ Fc {f} Hz Q 0.707'] * 2
 PKF = lambda f, g, q=1: f'Filter: ON PK Fc {f} Hz Gain {g} dB Q {q}'
 CONV = lambda n: [f'Convolution: EqualizerAPP_{n}_`sampleRate`.wav']
 SH = lambda t, f, g: f'Filter: ON {t} Fc {f} Hz Gain {g} dB Q 0.7'
+# Высота голоса в полутонах. second и mix: второй голос поверх первого и его доля, wobble: дрожание
+VOICE = lambda pitch, second=0, mix=0, wobble=0: f'VSTPlugin: Library {VOICE_DLL} Pitch {pitch / 24 + .5:.4f} Second {second / 24 + .5:.4f} Mix {mix:g} Wobble {wobble:g}'
 FX = dict(
     bass=('bass', [SH('LSC', 140, 5), PKF(320, -2)]), thin=('bass', ['Filter: ON HPQ Fc 160 Hz Q 0.707', SH('LSC', 250, -3)]),
     host=('role', [SH('LSC', 130, 5), PKF(400, -4), PKF(3500, 3, .9), SH('HSC', 10000, 2)]), story=('role', [SH('LSC', 120, 3), PKF(500, -4), PKF(1800, 2), SH('HSC', 7000, -3)]),
@@ -202,6 +206,8 @@ FX = dict(
     near=('near', [PKF(300, -3), PKF(2500, 4, .8), SH('HSC', 9000, 2)]), diction=('near', [SH('LSC', 250, -4), PKF(1800, 3), PKF(4000, 4)]),
     air=('top', [SH('HSC', 9000, 5)]), velvet=('top', [SH('LSC', 200, 2), PKF(3000, -4, .8), SH('HSC', 7000, -5)]), bright=('top', [SH('LSC', 220, -3), PKF(1500, 2), SH('HSC', 4500, 5)]),
     ess=('ess', [PKF(7000, -6, 1.2)]), nose=('nose', [PKF(1000, -5, 1.4)]), pop=('pop', HP2(110)), mains=('mains', [PKF(50, -24, 6), PKF(100, -15, 9), PKF(150, -12, 12)]),
+    # голос меняется после правки тембра, но до телефона и рации, чтобы их узкая полоса осталась на месте
+    ogre=('voice', [VOICE(-7, -12, .3), SH('LSC', 150, 3), PKF(2500, 4, .8)]), troll=('voice', [VOICE(10, wobble=.3), 'Filter: ON HPQ Fc 180 Hz Q 0.707', PKF(3200, 3, .8)]),
     phone=('line', HP2(300) + LP2(3400)), walkie=('line', HP2(500) + LP2(2600) + [PKF(1500, 9, 1.2)]), retro=('line', HP2(220) + LP2(4500) + [PKF(900, 6)]),
     mega=('line', HP2(420) + LP2(5500) + [PKF(2200, 11, 1.3)]), wall=('line', LP2(450)), water=('line', LP2(260) + LP2(600) + [PKF(220, 6, 2)]),
     **{n: ('space', CONV(n)) for n in ('echo', 'twin', 'bath', 'hall', 'cave', 'stadium', 'station', 'metal')})
@@ -295,7 +301,7 @@ def describe(text):
         if not k or re.match(r'Filter[^:]*:\s*OFF', l, re.I) or k in ('device', 'channel', 'stage', 'if', 'elseif', 'else', 'endif', 'eval'): continue
         if k == 'vstplugin':
             m = re.search(r'Library\s+("[^"]+"|\S+)', l, re.I); n = os.path.basename(m[1].strip('"')) if m else 'плагин'
-            n = next((v for w, v in dict(rnnoise='Шумодав', deep_filter='Шумодав', reaeq='Эквалайзер', loudmax='Лимитер', reagate='Гейт', reacomp='Компрессор', kotelnikov='Компрессор').items() if w in n.lower()), re.sub(r'\.dll$', '', n, flags=re.I))
+            n = next((v for w, v in dict(rnnoise='Шумодав', deep_filter='Шумодав', reaeq='Эквалайзер', loudmax='Лимитер', reagate='Гейт', reacomp='Компрессор', kotelnikov='Компрессор', equalizerapp_voice='Высота голоса').items() if w in n.lower()), re.sub(r'\.dll$', '', n, flags=re.I))
         elif k == 'preamp':
             m = re.search(r'[-+]?[\d.]+', l.split(':', 1)[1]); v = float(m[0]) if m else 0
             if not v: continue

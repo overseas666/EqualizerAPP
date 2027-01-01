@@ -23,6 +23,7 @@ jobs:
         run: python -c "import os, update; assert os.environ['TAG'] == 'v' + update.CURRENT, 'tag and update.CURRENT differ'"
       - run: python test_apo.py
       - run: python test_update.py
+      - run: python test_voice.py
       - name: Inno Setup
         shell: bash
         run: |

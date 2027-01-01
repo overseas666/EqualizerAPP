@@ -6,6 +6,7 @@
 #define LoudSha "11cec4559de5194260432d11949a9e32fc8bbe0b94227d9b555bbda04641910a"
 #define VcUrl "https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
 #define VcSha "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+#define WebUrl "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
 [Setup]
 #ifdef TestRoot
@@ -13,7 +14,7 @@ AppId=EqualizerAPP-test
 PrivilegesRequired=lowest
 DefaultDirName={#TestRoot}\app
 OutputBaseFilename=EqualizerAPP-Setup-test
-  #define Extra '--port 8331 --no-browser --config-dir ' + TestRoot + '\conf --data ' + TestRoot + '\data'
+  #define Extra '--port 8331 --no-window --config-dir ' + TestRoot + '\conf --data ' + TestRoot + '\data'
 #else
 AppId={{7B0C5B52-3C0B-4B51-9C0E-2F6B8C0F4E19}
 PrivilegesRequired=admin
@@ -54,6 +55,7 @@ Source: "notices.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "GPL-3.0.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; плагины, которые уже стоят, не трогаем: на них могут держаться чужие настройки
 Source: "{#Plugin}"; DestDir: "{code:Plugins}"; Flags: onlyifdoesntexist uninsrestartdelete; Check: HasApo
+Source: "{#Voice}"; DestDir: "{code:Plugins}"; Flags: onlyifdoesntexist uninsrestartdelete; Check: HasApo
 Source: "{tmp}\loudmax\LoudMax64.dll"; DestDir: "{code:Plugins}"; Flags: external skipifsourcedoesntexist onlyifdoesntexist uninsrestartdelete; Check: HasApo
 
 [Icons]
@@ -64,7 +66,7 @@ Name: "{autodesktop}\{#App}"; Filename: "{app}\{#App}.exe"
 
 [Run]
 Filename: "{app}\{#App}.exe"; Description: "Запустить {#App}"; Flags: postinstall nowait skipifsilent runasoriginaluser
-Filename: "{app}\{#App}.exe"; Parameters: "--updated {#Extra}"; Flags: nowait runasoriginaluser; Check: IsUpdate
+Filename: "{app}\{#App}.exe"; Parameters: "{#Extra}"; Flags: nowait runasoriginaluser; Check: IsUpdate
 
 [UninstallRun]
 Filename: "{app}\{#App}.exe"; Parameters: "--uninstall {#Extra}"; Flags: runhidden waituntilterminated; RunOnceId: "apo"
@@ -195,6 +197,25 @@ begin
     SuppressibleMsgBox('Не поставились библиотеки Microsoft Visual C++. Без них может не работать шумодав. Их можно поставить отдельно с сайта Microsoft: «Visual C++ Redistributable x64».', mbError, MB_OK, IDOK);
 end;
 
+{ Окно программы рисует WebView2. В Windows 11 он есть всегда. Файл по этой ссылке Microsoft обновляет, поэтому сумма не закреплена. }
+function HasWebView: Boolean;
+var
+  V: String;
+  Key: String;
+begin
+  Key := 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  Result := (RegQueryStringValue(HKLM32, 'SOFTWARE\' + Key, 'pv', V) or RegQueryStringValue(HKCU, 'Software\' + Key, 'pv', V)) and (V <> '') and (V <> '0.0.0.0');
+end;
+
+procedure GetWebView;
+var
+  Code: Integer;
+begin
+  if HasWebView then Exit;
+  if not (Fetch('{#WebUrl}', 'webview2.exe', '') and Exec(ExpandConstant('{tmp}\webview2.exe'), '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code) and HasWebView) then
+    SuppressibleMsgBox('Не поставился Microsoft Edge WebView2, без него не откроется окно программы. Проверь интернет и запусти установщик ещё раз или поставь WebView2 с сайта Microsoft.', mbError, MB_OK, IDOK);
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
@@ -208,6 +229,7 @@ begin
     GetLoudMax;
 #ifndef TestRoot
     GetVc;
+    GetWebView;
 #endif
   end;
 end;
