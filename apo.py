@@ -21,6 +21,36 @@ def reg(key, default=None):
     except OSError: return default
 
 
+CLASSES = ('{EACD2258-FCAC-4FF4-B36D-419E924A6D79}', '{EC1CC9CE-FAED-4822-828A-82A81A6F018F}')      # обработчики EqualizerAPO до и после смешивания
+
+
+def attached(guid):
+    """Подключён ли APO к микрофону. Без этого Windows его не зовёт, и никакой пресет не слышен. None: узнать не вышло."""
+    import winreg
+    mode = winreg.KEY_READ | winreg.KEY_WOW64_64KEY; base = rf'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}'
+
+    def texts(path):
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, mode) as k:
+            subs, vals, _ = winreg.QueryInfoKey(k)
+            for i in range(vals):
+                v = winreg.EnumValue(k, i)[1]
+                for s in v if isinstance(v, list) else [v]:
+                    if isinstance(s, str): yield s.upper()
+            names = [winreg.EnumKey(k, i) for i in range(subs)]
+        for n in names: yield from texts(path + '\\' + n)
+
+    def ours(s):
+        if s in CLASSES: return True
+        try: return winreg.QueryValue(winreg.HKEY_LOCAL_MACHINE, rf'SOFTWARE\Classes\CLSID\{s}\InprocServer32').lower().endswith('equalizerapo.dll')
+        except OSError: return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, mode): pass
+    except OSError: return None
+    try: return any(ours(s) for s in set(texts(base + r'\FxProperties')) if GUID.match(s))
+    except FileNotFoundError: return False
+    except OSError: return None
+
+
 def wrap(orig, guid):
     bom = orig[:3] if orig[:3] == b'\xef\xbb\xbf' else b''
     return bom + HEAD % guid.encode() + orig[len(bom):] + TAIL
@@ -48,6 +78,10 @@ class Apo:
     @property
     def ok(self): return bool(self.dir and os.path.exists(self.path('config.txt')))
     def path(self, n): return os.path.join(self.dir, n)
+
+    def picker(self):
+        """Окно APO, где отмечают устройства. С версии 1.4 называется иначе."""
+        return next((p for n in ('DeviceSelector.exe', 'Configurator.exe') if self.install and os.path.exists(p := os.path.join(self.install, n))), None)
 
     def read(self, n):
         try:
@@ -80,7 +114,7 @@ class Apo:
             raise
 
     def status(self):
-        s = dict(ok=self.ok, dir=self.dir, guid=None, error=None, undo=bool(self.metas()))
+        s = dict(ok=self.ok, dir=self.dir, guid=None, error=None, undo=bool(self.metas()), picker='Configurator' if (self.picker() or '').endswith('Configurator.exe') else 'Device Selector')
         if s['ok']:
             try: s['guid'] = unwrap(self.config())[1]
             except Problem as e: s['error'] = str(e)

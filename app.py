@@ -117,8 +117,15 @@ class App:
     # ---------- команды страницы ----------
     def do_state(self):
         s = self.apo.status(); d = self.apo.plugins
-        return dict(apo=s, test=self.test_config, mics=mic.devices(), noise=os.path.exists(os.path.join(d, engine.NOISE_DLL)), limiter=os.path.exists(os.path.join(d, engine.LIMIT_DLL)), plugins=d,
+        return dict(apo=s, test=self.test_config, mics=[dict(m, apo=apo.attached(m['guid'])) for m in mic.devices()], noise=os.path.exists(os.path.join(d, engine.NOISE_DLL)), limiter=os.path.exists(os.path.join(d, engine.LIMIT_DLL)), plugins=d,
                     presets=self.presets(), recovered=self.recovered, last=bool(self.recordings()), version=VERSION, app=update.CURRENT, fx={k: v[0] for k, v in engine.FX.items()}, tilt=dict(warm=engine.WARM, clear=engine.CLEAR), error=self.start_error or s['error'], backups=self.apo.backups)
+
+    def do_picker(self):
+        """Открыть окно APO, где отмечают микрофоны. Права администратора Windows спросит сама."""
+        p = self.apo.picker()
+        if not p: raise Problem('Не нашёл окно выбора устройств EqualizerAPO. Поищи его в меню «Пуск»: Device Selector или Configurator')
+        if ctypes.windll.shell32.ShellExecuteW(None, 'open', p, None, self.apo.install, 1) <= 32: raise Problem('Окно выбора устройств не открылось. Нажми «Да», когда Windows спросит разрешение')
+        return {}
 
     def spawn(self, f):
         if not self.busy.acquire(blocking=False): raise Problem('Запись уже идёт')

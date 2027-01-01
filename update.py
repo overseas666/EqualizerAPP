@@ -2,7 +2,7 @@
 import ctypes, hashlib, json, os, re, tempfile, urllib.request
 from engine import Problem
 
-CURRENT = '1.1.0'                                                 # поднять перед каждым выпуском, метка в git: v1.0.0
+CURRENT = '1.1.1'                                                 # поднять перед каждым выпуском, метка в git: v1.0.0
 REPO, ASSET, MAX_SIZE = 'overseas666/EqualizerAPP', 'EqualizerAPP-Setup.exe', 300 * 2 ** 20
 
 

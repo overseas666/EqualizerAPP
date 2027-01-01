@@ -54,6 +54,28 @@ class T(unittest.TestCase):
         self.put(f'Preamp: -1 dB\nDevice: Наушники\nPreamp: -5 dB\nDevice: Mic {G}\nPreamp: -7 dB\nDevice: all\nPreamp: -2 dB'.encode())
         self.assertEqual(self.a.current(G, 'Mic Fifine').split('\n'), ['Preamp: -1 dB', 'Preamp: -7 dB', 'Preamp: -2 dB'])
 
+    def test_attached(self):
+        """Реестр подменён: микрофон без APO, с APO, с APO другой версии во вложенном ключе и неизвестный."""
+        import winreg; B = rf'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{G}'; C = '{12345678-FAED-4822-828A-82A81A6F018F}'
+        def check(tree, dll=''):
+            class K:
+                def __init__(s, p): s.p = p
+                def __enter__(s): return s
+                def __exit__(s, *a): pass
+            def op(r, p, *a):
+                if p not in tree: raise FileNotFoundError
+                return K(p)
+            def qv(r, p):
+                if C not in p or not dll: raise FileNotFoundError
+                return dll
+            kids = lambda k: [p[len(k.p) + 1:] for p in tree if p.startswith(k.p + '\\') and '\\' not in p[len(k.p) + 1:]]
+            with mock.patch.multiple(winreg, OpenKey=op, QueryValue=qv, QueryInfoKey=lambda k: (len(kids(k)), len(tree[k.p]), 0), EnumValue=lambda k, i: ('x', tree[k.p][i], 1), EnumKey=lambda k, i: kids(k)[i]): return apo.attached(G)
+        F = B + r'\FxProperties'
+        self.assertIsNone(check({})); self.assertIs(check({B: []}), False); self.assertIs(check({B: [], F: ['{27384E53-9860-0AC3-9519-C60EBCAA2C71}', 5, b'x']}), False)
+        self.assertIs(check({B: [], F: [apo.CLASSES[1].lower()]}), True); self.assertIs(check({B: [], F: [], F + r'\User': [['a', C]]}, r'C:\x\EqualizerAPO.dll'), True); self.assertIs(check({B: [], F: [C]}, r'C:\x\other.dll'), False)
+    def test_picker(self):
+        d = self.a.install = os.path.join(self.t.name, 'apo'); os.mkdir(d); self.assertIsNone(self.a.picker())
+        for n, s in (('Configurator.exe', 'Configurator'), ('DeviceSelector.exe', 'Device Selector')): open(os.path.join(d, n), 'w').close(); self.assertEqual(os.path.basename(self.a.picker()), n); self.assertEqual(self.a.status()['picker'], s)
     def test_clear_and_back(self):
         s0 = self.state(); self.a.clear(G, 'Мой'); self.assertEqual(self.a.cleared(G), 'Мой'); self.assertIsNone(self.a.cleared(G2))
         self.assertIn(b'Preamp: -3 dB', self.state()[0]); self.a.undo(); self.assertEqual(self.state(), s0); self.assertIsNone(self.a.cleared(G))
