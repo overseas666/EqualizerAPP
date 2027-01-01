@@ -98,6 +98,13 @@ class Apo:
             elif on: out.append(l)
         return '\n'.join(out)
 
+    def cleared(self, guid):
+        """Если пресет сняли через программу: имя, под которым он сохранён."""
+        m = re.match(r'# EqualizerAPP: clean\r?\n# saved: ([^\r\n]*)', self.current(guid, '')) if unwrap(self.config())[1] == guid else None
+        return m and m[1]
+
+    def clear(self, guid, name): return self.install_preset(guid, f'# EqualizerAPP: clean\n# saved: {name}\n', 'снятие пресета')
+
     # ---------- временное отключение ----------
     @contextlib.contextmanager
     def bypass(self, guid, text=b'# EqualizerAPP: recording, processing is off\r\n'):
@@ -178,3 +185,5 @@ class Apo:
             self.recover(); orig, g = unwrap(self.config())
             if g is None: raise Problem('EqualizerAPP сейчас не установлен в APO')
             self.backup(orig, None, 'удаление EqualizerAPP'); self.write_both(None, orig)
+            for n in os.listdir(self.dir):
+                if re.fullmatch(r'EqualizerAPP_[a-z]+_\d+\.wav', n): os.remove(self.path(n))

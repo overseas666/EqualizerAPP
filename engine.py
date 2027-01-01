@@ -91,6 +91,7 @@ def stages(text):
             k = KIND.get(m[1].upper(), m[1].upper())
             if k in ('LSC', 'HSC') and not m[4]: raise Problem(f'Строка не поддержана: {l[:70]}')
             out.append(('eq', k, float(m[2]), float(m[3] or 0), float(m[4] or 2 ** -.5), l))
+        elif m := impulses(l): out.append(('conv', m[0], l))
         elif m := re.match(r'Copy:\s*([LR])=([LR])$', l): out.append(('copy', m[1], m[2], l))
         else: raise Problem(f'Строка не поддержана: {l[:70]}')
     return out
@@ -143,11 +144,11 @@ class Chain:
         return v
 
     def run(self, x, sts):
-        n = fftlen(len(x)); h = None
+        n = fftlen(len(x) + max([len(impulse(s[1], SR)) for s in sts if s[0] == 'conv'], default=0)); h = None
         for s in sts:
-            if s[0] in ('gain', 'eq'):
+            if s[0] in ('gain', 'eq', 'conv'):
                 if h is None: h = np.ones(n // 2 + 1, complex)
-                h = h * (10 ** (s[1] / 20) if s[0] == 'gain' else curve(*s[1:5], n))
+                h = h * (np.fft.rfft(impulse(s[1], SR), n) if s[0] == 'conv' else 10 ** (s[1] / 20) if s[0] == 'gain' else curve(*s[1:5], n))
                 continue
             if h is not None: x, h = fmul(x, h, n), None
             if s[0] == 'vst': x = self.vst(s).run(x)
@@ -184,18 +185,73 @@ def lufs(x, sp):
 EQ = [('low', 'LSC', 130, .7), ('chest', 'PK', 210, 1.0), ('box', 'PK', 420, 1.0), ('mid', 'PK', 1200, .9),
       ('clar', 'PK', 3000, .9), ('sib', 'PK', 7000, 1.4), ('air', 'HSC', 10500, .7)]
 IDS = [e[0] for e in EQ]
-STYLES = {'Ровный': {}, 'Тёплый': dict(low=4, chest=4, clar=-3, air=-3), 'Чёткий': dict(low=-3, chest=-2, box=-5, mid=2, clar=5, air=3),
-          'Плотный': dict(low=7, box=-6, clar=2, air=2), 'Мягкий': dict(mid=-3, clar=-4, sib=-5, air=-2), 'Яркий': dict(box=-2, clar=3, sib=2, air=7),
-          'Глубокий': dict(low=7, chest=3, mid=-3), 'Лёгкий': dict(low=-6, chest=-4, clar=2, air=2)}
+# Ползунок «теплее - чётче», крайние положения -5 и 5
+WARM, CLEAR = dict(low=4, chest=4, mid=-1, clar=-4, air=-3), dict(low=-3, chest=-2, mid=2, clar=5, air=3)
+# Ровная речь: громкие слова упираются в потолок первого LoudMax, тихие остаются и становятся слышнее
+EVEN_LINE = f'VSTPlugin: Library {LIMIT_DLL} Thresh 1 Output 0.96'
+# Фильтры-добавки: id -> (группа, строки APO). Из одной группы включён только один, разные группы складываются.
+HP2 = lambda f: [f'Filter: ON HPQ Fc {f} Hz Q 0.707'] * 2
+LP2 = lambda f: [f'Filter: ON LPQ Fc {f} Hz Q 0.707'] * 2
+PKF = lambda f, g, q=1: f'Filter: ON PK Fc {f} Hz Gain {g} dB Q {q}'
+CONV = lambda n: [f'Convolution: EqualizerAPP_{n}_`sampleRate`.wav']
+SH = lambda t, f, g: f'Filter: ON {t} Fc {f} Hz Gain {g} dB Q 0.7'
+FX = dict(
+    bass=('bass', [SH('LSC', 140, 5), PKF(320, -2)]), thin=('bass', ['Filter: ON HPQ Fc 160 Hz Q 0.707', SH('LSC', 250, -3)]),
+    host=('role', [SH('LSC', 130, 5), PKF(400, -4), PKF(3500, 3, .9), SH('HSC', 10000, 2)]), story=('role', [SH('LSC', 120, 3), PKF(500, -4), PKF(1800, 2), SH('HSC', 7000, -3)]),
+    whisper=('role', [SH('LSC', 150, 4), PKF(450, -4), SH('HSC', 6500, 7)]),
+    near=('near', [PKF(300, -3), PKF(2500, 4, .8), SH('HSC', 9000, 2)]), diction=('near', [SH('LSC', 250, -4), PKF(1800, 3), PKF(4000, 4)]),
+    air=('top', [SH('HSC', 9000, 5)]), velvet=('top', [SH('LSC', 200, 2), PKF(3000, -4, .8), SH('HSC', 7000, -5)]), bright=('top', [SH('LSC', 220, -3), PKF(1500, 2), SH('HSC', 4500, 5)]),
+    ess=('ess', [PKF(7000, -6, 1.2)]), nose=('nose', [PKF(1000, -5, 1.4)]), pop=('pop', HP2(110)), mains=('mains', [PKF(50, -24, 6), PKF(100, -15, 9), PKF(150, -12, 12)]),
+    phone=('line', HP2(300) + LP2(3400)), walkie=('line', HP2(500) + LP2(2600) + [PKF(1500, 9, 1.2)]), retro=('line', HP2(220) + LP2(4500) + [PKF(900, 6)]),
+    mega=('line', HP2(420) + LP2(5500) + [PKF(2200, 11, 1.3)]), wall=('line', LP2(450)), water=('line', LP2(260) + LP2(600) + [PKF(220, 6, 2)]),
+    **{n: ('space', CONV(n)) for n in ('echo', 'twin', 'bath', 'hall', 'cave', 'stadium', 'station', 'metal')})
+SPACE = [n for n in FX if FX[n][0] == 'space']
+RATES = (16000, 32000, 44100, 48000, 96000, 192000)
 
 
-def eq_response(gains):
-    return sum(db(abs(biquad(t, f, gains.get(i, 0), q, BANDS))) for i, t, f, q in EQ)
+def reverb(sr, rt, pre, wet, lp, hp=180):
+    """Хвост помещения: затухающий шум. rt: за сколько секунд стихает, pre: пауза до него, wet: громкость."""
+    n = int((rt * 1.1 + pre) * sr); t = np.arange(n) / sr; w = np.random.default_rng(7).standard_normal(n) * 10 ** (-3 * np.maximum(t - pre, 0) / rt) * (t > pre)
+    f = np.fft.rfftfreq(2 * n, 1 / sr); w = np.fft.irfft(np.fft.rfft(w, 2 * n) / (1 + (f / lp) ** 2) * (f > hp), 2 * n)[:n]; return w * wet / np.sqrt((w ** 2).sum())
 
 
-def distance(a, b):
-    """Насколько тембры отличаются на слух, дБ: общий сдвиг громкости не считается."""
-    d = (eq_response(a) - eq_response(b))[1:]; return float(np.sqrt(((d - d.mean()) ** 2).mean()))
+def taps(sr, *pairs):
+    """Повторы (секунды, громкость), чуть глуше самого голоса."""
+    m = max(1, round(sr / 9000)); h = np.zeros(int((max(t for t, _ in pairs) + .01) * sr) + m)
+    for t, g in pairs: h[round(t * sr):round(t * sr) + m] += g / m
+    return h
+
+
+@functools.lru_cache(12)
+def impulse(name, sr):
+    """Отзвук: прямой голос + повторы и хвосты. Половинная громкость, чтобы не упереться в потолок файла."""
+    parts = dict(echo=lambda: [taps(sr, *[(.26 * i, .45 ** i) for i in range(1, 5)])], twin=lambda: [taps(sr, (.027, .8), (.043, .4))], metal=lambda: [taps(sr, *[(.0085 * i, .8 ** i) for i in range(1, 23)])],
+                 bath=lambda: [reverb(sr, .7, .004, .75, 9000)], hall=lambda: [reverb(sr, 1.4, .018, .5, 3500)], cave=lambda: [reverb(sr, 2.6, .04, .75, 2200), taps(sr, (.34, .35), (.68, .14))],
+                 stadium=lambda: [taps(sr, (.17, .5), (.31, .36), (.49, .22)), reverb(sr, 1.8, .08, .35, 3000)], station=lambda: [taps(sr, (.11, .55), (.23, .35), (.38, .18)), reverb(sr, 1.3, .03, .4, 3000)])[name]()
+    h = np.zeros(max(map(len, parts))); h[0] = 1
+    for q in parts: h[:len(q)] += q
+    if name == 'station':                                         # вокзальный громкоговоритель: узкая полоса вместе с отзвуком
+        n = 2 * len(h); f = np.arange(n // 2 + 1) / n * SR; k = SR / sr
+        h = np.fft.irfft(np.fft.rfft(h, n) * biquad('HP', 380 * k, 0, .707, f) ** 2 * biquad('LP', 3600 * k, 0, .707, f) * biquad('PK', 1600 * k, 6, 1, f), n)[:n // 2]
+    return h * .5
+
+
+def write_impulse(folder, name):
+    for sr in RATES:
+        p = os.path.join(folder, f'EqualizerAPP_{name}_{sr}.wav'); v = (impulse(name, sr) * 8388607).round().astype('<i4')
+        with wave.open(p + '.tmp', 'wb') as w: w.setnchannels(1); w.setsampwidth(3); w.setframerate(sr); w.writeframes(v.view('u1').reshape(-1, 4)[:, :3].tobytes())
+        os.replace(p + '.tmp', p)
+
+
+def impulses(text): return sorted(set(re.findall(rf'^Convolution: EqualizerAPP_({"|".join(SPACE)})_`sampleRate`\.wav\s*$', text, re.M)))
+
+
+def clean_fx(v):
+    """Из одной группы остаётся последний."""
+    out = {}
+    for i in v if isinstance(v, list) else []:
+        if i in FX: out[FX[i][0]] = i
+    return [i for i in FX if i in out.values()]
 
 
 def clean_preset(p):
@@ -204,7 +260,9 @@ def clean_preset(p):
     g = p.get('gains') or {}
     return dict(name=re.sub(r'[\r\n]+', ' ', str(p.get('name', 'Без названия')))[:60], noise=bool(p.get('noise', True)), vad=round(lim(p.get('vad', .35), 0, .95), 2),
                 hp=bool(p.get('hp', True)), loud=lim(p.get('loud', -20), -30, -12), base=str(p.get('base') or ''),
-                gains={i: round(lim(g.get(i, 0), -15, 15), 1) for i in IDS})
+                gains={i: round(lim(g.get(i, 0), -15, 15), 1) for i in IDS}, tilt=round(lim(p.get('tilt', 0), -5, 5), 1),
+                hum=bool(p.get('hum')), humf=round(lim(p.get('humf', 320), 150, 800)), humg=round(lim(p.get('humg', 3), 0, 12), 1),
+                fx=clean_fx(p.get('fx')), even=bool(p.get('even')), push=round(lim(p.get('push', 5), 0, 12), 1))
 
 
 def front_lines(p, fix):
@@ -212,8 +270,13 @@ def front_lines(p, fix):
 
 
 def eq_lines(p):
+    way = WARM if p['tilt'] < 0 else CLEAR; g = {i: round(p['gains'][i] + way.get(i, 0) * abs(p['tilt']) / 5, 1) for i in IDS}
     return [l for l in p['base'].splitlines() if l.strip()] + (['Filter: ON HPQ Fc 75 Hz Q 0.707'] if p['hp'] else []) + \
-        [f'Filter: ON {t} Fc {f} Hz Gain {p["gains"][i]:g} dB Q {q:g}' for i, t, f, q in EQ if p['gains'][i]]
+        ([f'Filter: ON PK Fc {p["humf"]:g} Hz Gain {-p["humg"]:g} dB Q 1.2'] if p['hum'] and p['humg'] else []) + \
+        [f'Filter: ON {t} Fc {f} Hz Gain {g[i]:g} dB Q {q:g}' for i, t, f, q in EQ if g[i]] + [l for i in p['fx'] if FX[i][0] != 'space' for l in FX[i][1]]
+
+
+def space_lines(p): return [l for i in p['fx'] if FX[i][0] == 'space' for l in FX[i][1]]
 
 
 def split_current(text):
@@ -224,14 +287,34 @@ def split_current(text):
     return dict(name='На основе нынешнего', noise=noise, vad=.35, hp=False, gains={}, base='\n'.join(s[-1] for s in rest))
 
 
+def describe(text):
+    """Из чего состоит обработка, простыми словами. Понимает и те строки, которые рендер повторить не умеет."""
+    out = []
+    for l in text.splitlines():
+        l = l.strip(); k = l.split(':')[0].split()[0].lower() if l and l[0] != '#' else ''
+        if not k or re.match(r'Filter[^:]*:\s*OFF', l, re.I) or k in ('device', 'channel', 'stage', 'if', 'elseif', 'else', 'endif', 'eval'): continue
+        if k == 'vstplugin':
+            m = re.search(r'Library\s+("[^"]+"|\S+)', l, re.I); n = os.path.basename(m[1].strip('"')) if m else 'плагин'
+            n = next((v for w, v in dict(rnnoise='Шумодав', deep_filter='Шумодав', reaeq='Эквалайзер', loudmax='Лимитер', reagate='Гейт', reacomp='Компрессор', kotelnikov='Компрессор').items() if w in n.lower()), re.sub(r'\.dll$', '', n, flags=re.I))
+        elif k == 'preamp':
+            m = re.search(r'[-+]?[\d.]+', l.split(':', 1)[1]); v = float(m[0]) if m else 0
+            if not v: continue
+            n = f'Громкость {v:+.1f} дБ'.replace('.', ',').replace('-', '−')
+        else: n = {'filter': 'Эквалайзер', 'graphiceq': 'Эквалайзер', 'delay': 'Задержка', 'convolution': 'Отзвук', 'include': 'Другой файл', 'copy': 'Каналы'}.get(k, k)
+        if not out or out[-1] != n: out.append(n)
+    return out
+
+
 # ---------- рабочий процесс ----------
 def read_wav(path):
-    with wave.open(path) as w: return np.frombuffer(w.readframes(w.getnframes()), '<i2').reshape(-1, 2) / 32768
+    with wave.open(path) as w: x = np.frombuffer(w.readframes(w.getnframes()), '<i2').reshape(-1, w.getnchannels()) / 32768
+    return np.repeat(x, 2, 1) if x.shape[1] == 1 else x
 
 
 def write_wav(path, x):
     with wave.open(path, 'wb') as w:
-        w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR)
+        if np.array_equal(x[:, 0], x[:, 1]): x = x[:, :1]           # одинаковые каналы: вдвое меньше данных для браузера
+        w.setnchannels(x.shape[1]); w.setsampwidth(2); w.setframerate(SR)
         w.writeframes((np.clip(x, -1, 1) * 32767).round().astype('<i2').tobytes())
 
 
@@ -310,7 +393,11 @@ class Worker:
             p = clean_preset(it['preset']); target = p['loud']; stages(p['base'])
             if p['noise'] and not self.has(NOISE_DLL): p['noise'] = False
             a, b = front_lines(p, self.fix), eq_lines(p)
-            o, g, L = self.finish(self.chain.run(self.front(a), stages('\n'.join(b))), target, lim)
+            x = self.chain.run(self.front(a), stages('\n'.join(b)))
+            if p['even'] and p['push'] and lim:
+                c = self.even_lines(x, p['push']); b += c; x = self.chain.run(x, stages('\n'.join(c)))
+            if c := space_lines(p): b += c; x = self.chain.run(x, stages('\n'.join(c)))     # отзвук после выравнивания, чтобы хвосты не стали громче
+            o, g, L = self.finish(x, target, lim)
             text = '\n'.join([f'# EqualizerAPP: {p["name"]}'] + a + b + [f'Preamp: {g:.1f} dB'] + ([LIMIT_LINE] if lim else [])) + '\n'
         r = db(np.sqrt((o ** 2).mean(0)))
         if abs(r[0] - r[1]) > 12: raise Problem('Плагин отдаёт звук только в один канал. Такой вариант ставить нельзя')
@@ -323,36 +410,37 @@ class Worker:
 
     def render(self, items): return [self.render_one(i) for i in items]
 
-    def auto_gains(self):
-        """Осторожно подтягиваем голос к среднему спектру речи. Ниже 160 Гц не трогаем: там многое решает высота голоса."""
-        if self.auto is None:
-            lines = front_lines(dict(noise=self.has(NOISE_DLL), vad=.35), self.fix)
-            t = tone(self.front(lines)[SR:, 0], self.sp)[2:21]
-            want = TARGET - t; want -= want.mean(); ids = [e for e in EQ if e[0] != 'low']
-            A = np.array([db(abs(biquad(ty, f, 1, q, TARGET_F))) for _, ty, f, q in ids]).T
-            A = np.column_stack([A, np.ones(len(TARGET_F))])       # последний столбец: общая громкость
-            reg = np.diag([1.] * len(ids) + [1e-6])
-            s = np.linalg.solve(A.T @ A + reg, A.T @ want)[:-1] * .6
-            self.auto = {e[0]: round(float(np.clip(v, -5, 5)), 1) for e, v in zip(ids, s)}
-        return self.auto
+    def even_lines(self, x, push):
+        """На сколько дБ громкая речь заходит за потолок, на столько она и прижимается."""
+        pk = db(abs(frames(x[SR:, 0])).max(1))[self.sp]
+        return [f'Preamp: {push - 1 - float(np.percentile(pk, 95)):.1f} dB', EVEN_LINE]
 
-    def round(self, base, scale, seen):
-        """Четыре варианта вокруг base. Каждый заметно (от 3 дБ) отличается и от base, и от соседей."""
-        first = base is None
-        if first: base = dict(name='Ровный', noise=True, vad=.35, hp=True, gains=self.auto_gains(), base='')
-        base = clean_preset(base); order = [s for s in STYLES if first or s != 'Ровный']
-        if not first: order = [s for s in order if s not in seen] + [s for s in order if s in seen]
-        out = [dict(base, style='Ровный')] if first else []
-        for s in order:
-            if s == 'Ровный' or len(out) == 4: continue
-            k = scale if first else scale * .6
-            while True:
-                g = {i: float(np.clip(base['gains'][i] + k * STYLES[s].get(i, 0), -10, 10)) for i in IDS}
-                near = min([distance(g, base['gains'])] + [distance(g, o['gains']) for o in out])
-                if near >= 3 * max(1, scale * .8) or k > 3: break
-                k += .15
-            if near >= 2: out.append(clean_preset(dict(base, name=s if first else f'{base["name"]}, {s.lower()}', gains=g)) | dict(style=s))
-        return out
+    def advise(self):
+        """Подбор по записи. Меряем всю запись, а не только кусок для прослушивания. Исправляем явное и с запасом."""
+        if self.x is None: raise Problem('Сначала нужна запись голоса')
+        if self.auto: return self.auto
+        x = self.x[:, [1, 1] if self.fix == 'L=R' else [0, 0]]; sp = speech(x[:, 0]); f = level(x[:, 0])
+        talk = float(10 * np.log10((10 ** (f[sp] / 10)).mean())); gap = round(talk - float(np.percentile(f, 5)))
+        noise = self.has(NOISE_DLL) and gap < 50
+        # тембр меряем после шумодава, иначе ровный шум выдаст себя за яркость
+        y = self.chain.run(x, stages('\n'.join(front_lines(dict(noise=self.has(NOISE_DLL), vad=.35), ''))))
+        d = tone(y[:, 0], sp)[2:21] - TARGET; d -= d.mean()
+        # гул: самый заметный бугор между 200 и 630 Гц над плавной линией соседей
+        k = np.arange(1, 7); side = np.r_[0, 8:13]; line = np.polyval(np.polyfit(side, d[side], 1), np.arange(19)); over = (d - line)[k]
+        over = np.convolve(np.pad(over, 1, 'edge'), [.25, .5, .25], 'valid'); m = int(over.argmax()); humg = round(float(np.clip(over[m] * .6, 0, 6)) * 2) / 2
+        hum = humg >= 1.5; humf = round(float(TARGET_F[k[m]]) / 10) * 10
+        if hum: d = d - humg * -db(abs(biquad('PK', humf, -1, 1.2, TARGET_F)))
+        # ровность: разница между громкими и тихими словами
+        kw = kweight(fftlen(len(y))); q = fmul(y, kw, fftlen(len(y)))[:, 0]; n = 4; e = np.array([(frames(q)[i:i + n] ** 2).mean() for i in range(len(sp) - n + 1) if sp[i:i + n].mean() >= .75])
+        e = 10 * np.log10(e + 1e-12); spread = float(np.percentile(e, 90) - np.percentile(e, 10)) if len(e) > 5 else 0.
+        push = round(float(np.clip((spread - 7) * .9, 0, 10)) * 2) / 2; even = self.has(LIMIT_DLL) and push >= 2
+        # остальной тембр: мягко, ниже 160 Гц не трогаем, там многое решает высота голоса
+        ids = [e for e in EQ if e[0] not in ('low', 'box')]; A = np.array([db(abs(biquad(ty, f0, 1, qq, TARGET_F))) for _, ty, f0, qq in ids]).T
+        A = np.column_stack([A, np.ones(len(TARGET_F))]); reg = np.diag([1.] * len(ids) + [1e-6]); g = np.linalg.solve(A.T @ A + reg, A.T @ -d)[:-1] * .5
+        gains = {i: 0 for i in IDS}; gains.update({e[0]: round(float(np.clip(v, -4, 4)) * 2) / 2 for e, v in zip(ids, g)})
+        self.auto = dict(gap=gap, spread=round(spread, 1), need=dict(noise=bool(noise), hum=hum, even=even),
+                         preset=dict(name='Мой голос', noise=bool(noise), vad=.35 if gap > 25 else .5, hp=True, loud=-20, base='', gains=gains, tilt=0, hum=hum, humf=humf, humg=humg if hum else 3, even=even, push=push if even else 5))
+        return self.auto
 
     def split(self, text): return split_current(text)
 

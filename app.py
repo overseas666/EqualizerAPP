@@ -2,7 +2,7 @@
 
 Локальный сервер только для этого компьютера + страница в браузере. Голос никуда не отправляется.
 """
-import argparse, glob, json, os, queue, re, secrets, shutil, subprocess, sys, tempfile, threading, time, urllib.request, webbrowser
+import argparse, glob, json, os, queue, re, secrets, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import apo, engine, mic
@@ -11,6 +11,7 @@ from engine import Problem
 HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 PORT, MAX_UPLOAD = 8317, 48000 * 8 * 300
 TOKEN = secrets.token_hex(16)
+VERSION = max(int(os.path.getmtime(os.path.join(HERE, f))) for f in ('web/index.html', 'app.py', 'engine.py', 'apo.py', 'mic.py') if os.path.exists(os.path.join(HERE, f)))
 
 
 class Engine:
@@ -82,7 +83,7 @@ class App:
         try: self.recovered = self.apo.ok and self.apo.recover()
         except Problem as e: self.start_error = str(e)
         self.engine = Pool(self.apo.plugins, self.tmp, self.log); self.presets_file = os.path.join(data, 'presets.json')
-        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.seen = time.monotonic(); self.busy = threading.Lock()
+        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.seen = time.monotonic(); self.busy = threading.Lock(); self.quit = False
 
     def mic_name(self, guid):
         n = next((d['name'] for d in mic.devices() if d['guid'] == guid), None)
@@ -92,7 +93,8 @@ class App:
     def presets(self):
         try:
             with open(self.presets_file, encoding='utf-8') as f: return json.load(f)
-        except (FileNotFoundError, ValueError): return []
+        except FileNotFoundError: return []
+        except ValueError: shutil.copy(self.presets_file, self.presets_file + '.broken'); return []     # не теряем то, что не прочиталось
 
     def save_presets(self, p):
         t = self.presets_file + '.tmp'
@@ -100,13 +102,21 @@ class App:
         os.replace(t, self.presets_file)
 
     def load(self, x):
-        self.nrec += 1; p = os.path.join(self.tmp, f'rec{self.nrec}.npy'); np.save(p, np.asarray(x, 'f4')); return self.engine.load(p)
+        """Новая запись: проверяем, отдаём звуковым процессам и запоминаем до следующей, чтобы не записывать голос каждый раз."""
+        self.nrec += 1; p = os.path.join(self.tmp, f'rec{self.nrec}.npy'); np.save(p, np.asarray(x, 'f4')); r = self.engine.load(p)
+        old = self.recordings(); i = str(time.time_ns()); d = os.path.join(self.data, f'recording_{i}.npy')
+        try: shutil.copyfile(p, d + '.tmp'); os.replace(d + '.tmp', d)
+        except OSError as e: print(repr(e), file=self.log, flush=True); return dict(r, rec=None)          # не запомнилось: работать можно и так
+        for f in old: os.remove(f)
+        return dict(r, rec=i)
+
+    def recordings(self): return sorted(glob.glob(os.path.join(glob.escape(self.data), 'recording_*.npy')))
 
     # ---------- команды страницы ----------
     def do_state(self):
         s = self.apo.status(); d = self.apo.plugins
         return dict(apo=s, test=self.test_config, mics=mic.devices(), noise=os.path.exists(os.path.join(d, engine.NOISE_DLL)), limiter=os.path.exists(os.path.join(d, engine.LIMIT_DLL)), plugins=d,
-                    presets=self.presets(), recovered=self.recovered, error=self.start_error or s['error'], backups=self.apo.backups)
+                    presets=self.presets(), recovered=self.recovered, last=bool(self.recordings()), version=VERSION, fx={k: v[0] for k, v in engine.FX.items()}, tilt=dict(warm=engine.WARM, clear=engine.CLEAR), error=self.start_error or s['error'], backups=self.apo.backups)
 
     def spawn(self, f):
         if not self.busy.acquire(blocking=False): raise Problem('Запись уже идёт')
@@ -147,13 +157,51 @@ class App:
     def do_record_status(self): return self.rec
     def do_record_stop(self): self.stop.set(); return {}
 
+    def do_resume(self):
+        """Последняя запись из прошлого раза."""
+        self.idle(); f = self.recordings()
+        if not f: raise Problem('Прошлой записи нет')
+        self.nrec += 1; p = os.path.join(self.tmp, f'rec{self.nrec}.npy'); shutil.copyfile(f[-1], p)
+        try: return dict(self.engine.load(p), rec=re.search(r'_(\d+)\.npy$', f[-1])[1])
+        except Problem: raise Problem('Прошлая запись не читается. Запиши голос ещё раз')
+
+    def do_forget(self):
+        for f in self.recordings(): os.remove(f)
+        return {}
+
     def do_current(self, guid):
         """Нынешний звук этого микрофона в APO, если мы умеем его точно повторить."""
         try:
-            t = self.apo.current(guid, self.mic_name(guid))
-            if not engine.stages(t): return dict(text=None, why='В APO для этого микрофона сейчас нет обработки')
-            return dict(text=t, base=engine.split_current(t))
-        except Problem as e: return dict(text=None, why=f'Нынешний звук из APO не получится повторить: {e}')
+            t = '\n'.join(self.apo.current(guid, self.mic_name(guid)).splitlines()); chain = engine.describe(t)
+            r = dict(text=None, chain=chain, cleared=self.apo.cleared(guid), saved=next((p['name'] for p in self.presets() if t in (p.get('text'), p.get('ready'))), None))
+            m = re.match(r'# EqualizerAPP: (.+)', t); r['title'] = m[1] if m and chain else None
+        except Problem as e: return dict(text=None, chain=[], why=str(e), error=str(e))
+        if not chain: return dict(r, why='В APO для этого микрофона сейчас нет обработки')
+        try: return dict(r, text=t, base=engine.split_current(t))
+        except Problem as e: return dict(r, why=f'Нынешний звук из APO не получится повторить: {e}')
+
+    def do_stash(self, guid, name):
+        """Сохранить нынешний пресет микрофона слово в слово и только потом снять его."""
+        self.idle(); t = '\n'.join(self.apo.current(guid, self.mic_name(guid)).splitlines()); ps = self.presets()
+        if not engine.describe(t): raise Problem('У этого микрофона сейчас нет обработки, сохранять нечего')
+        have = next((p['name'] for p in ps if t in (p.get('text'), p.get('ready'))), None); name = have or re.sub(r'\s+', ' ', str(name)).strip()[:50] or 'Мой пресет'
+        if not have:
+            used, n, k = {p['name'] for p in ps}, name, 2
+            while n in used: n = f'{name} {k}'; k += 1
+            name = n
+            try: p = engine.clean_preset(engine.split_current(t))
+            except Problem: p = dict(locked=True)                 # необычные строки: вернуть можно, подстраивать нельзя
+            self.save_presets(ps + [dict(p, name=name, text=t, chain=engine.describe(t))])
+            if not any(p['name'] == name and p.get('text') == t for p in self.presets()): raise Problem('Пресет не сохранился, поэтому из APO я его не убираю')
+        self.apo.clear(guid, name); return dict(name=name)
+
+    def do_restore(self, guid, name):
+        self.idle(); self.mic_name(guid); p = next((p for p in self.presets() if p['name'] == name and (p.get('text') or p.get('ready'))), None)
+        if not p: raise Problem(f'Пресет «{name}» не найден')
+        t = (p.get('text') or p['ready']) + '\n'; self.sounds(t); self.apo.install_preset(guid, t, name); return {}
+
+    def idle(self):
+        if self.busy.locked(): raise Problem('Дождись конца записи')
 
     def do_render(self, items):
         r = self.engine.call('render', items=items)
@@ -162,22 +210,38 @@ class App:
             i.pop('text')
         return r
 
-    def do_round(self, base=None, scale=1, seen=()): return self.engine.call('round', base=base, scale=min(2.5, max(.5, float(scale))), seen=list(seen))
+    def sounds(self, text):
+        """Эху и залу нужны файлы отзвука рядом с config.txt. Кладём их раньше, чем пресет."""
+        for n in engine.impulses(text):
+            if not all(os.path.exists(self.apo.path(f'EqualizerAPP_{n}_{sr}.wav')) for sr in engine.RATES): engine.write_impulse(self.apo.dir, n)
+
+    def titled(self, id, name):
+        if id not in self.texts: raise Problem('Звук ещё готовится, попробуй через секунду')
+        return '\n'.join([f'# EqualizerAPP: {name}'] + self.texts[id].splitlines()[1:])
+
+    def do_advise(self): return self.engine.call('advise')
 
     def do_install(self, guid, id, name):
         self.mic_name(guid)
-        if id not in self.texts: raise Problem('Сначала послушай этот вариант')
-        if self.busy.locked(): raise Problem('Дождись конца записи')
-        return dict(backup=self.apo.install_preset(guid, self.texts[id], str(name)[:60]))
+        self.idle(); self.sounds(self.texts.get(id, ''))
+        return dict(backup=self.apo.install_preset(guid, self.titled(id, re.sub(r'\s+', ' ', str(name)).strip()[:60]) + '\n', str(name)[:60]))
 
-    def do_undo(self, force=False): return self.apo.undo(bool(force))
+    def do_undo(self, force=False):
+        r = self.apo.undo(bool(force)); self.sounds('\n'.join(apo.decode(self.apo.read(apo.OWN) or b'').splitlines())); return r
     def do_remove(self): self.apo.remove(); return {}
 
-    def do_save(self, preset):
-        p = engine.clean_preset(preset); self.save_presets([q for q in self.presets() if q['name'] != p['name']] + [p]); return self.presets()
+    def do_save(self, preset, id):
+        """Вместе с настройками храним готовый текст для APO: такой пресет можно включить и без новой записи."""
+        p = engine.clean_preset(preset); p['name'] = re.sub(r'\s+', ' ', p['name']).strip()
+        if not p['name']: raise Problem('Напиши название пресета')
+        if any(q['name'] == p['name'] and q.get('text') for q in self.presets()): raise Problem('Под этим именем лежит пресет из APO. Выбери другое название')
+        p['ready'] = self.titled(id, p['name'])
+        ps = self.presets(); k = next((i for i, q in enumerate(ps) if q['name'] == p['name']), len(ps)); ps[k:k + 1] = [p]
+        self.save_presets(ps); return self.presets()
 
     def do_delete(self, name): self.save_presets([q for q in self.presets() if q['name'] != name]); return self.presets()
-    def do_ping(self): return dict(app='EqualizerAPP')
+    def do_ping(self): return dict(app='EqualizerAPP', version=VERSION)
+    def do_quit(self): self.idle(); self.quit = True; return {}
 
     def close(self):
         self.stop.set()
@@ -187,6 +251,7 @@ class App:
 
 def handler(app, port):
     hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
+    with open(os.path.join(HERE, 'web', 'index.html'), encoding='utf-8') as f: page = f.read().replace('__TOKEN__', TOKEN).encode()     # одна версия со страницей
 
     class H(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -200,7 +265,7 @@ def handler(app, port):
         def do_GET(self):
             if self.headers.get('Host') not in hosts: return self.out(403, {})
             if self.path == '/':
-                with open(os.path.join(HERE, 'web', 'index.html'), encoding='utf-8') as f: return self.out(200, f.read().replace('__TOKEN__', TOKEN).encode(), 'text/html; charset=utf-8')
+                return self.out(200, page, 'text/html; charset=utf-8')
             if self.path == '/ping': return self.out(200, app.do_ping())
             if m := re.fullmatch(r'/audio/([abc]\d+)\.wav', self.path):
                 try:
@@ -229,13 +294,39 @@ def fail(text):
     import ctypes; ctypes.windll.user32.MessageBoxW(None, text, 'EqualizerAPP', 0x10)
 
 
+def stop_old(port):
+    """Самые первые версии не умеют закрываться по просьбе. Останавливаем процесс, который держит наш порт, если это Python или EqualizerAPP."""
+    run = lambda *c: subprocess.run(c, capture_output=True, creationflags=0x08000000).stdout.decode('ascii', 'ignore')
+    m = re.search(rf'127\.0\.0\.1:{port}\s+0\.0\.0\.0:0\s+\S*\s+(\d+)', run('netstat', '-ano', '-p', 'TCP'))
+    if not m or not re.match(r'"(python|pythonw|EqualizerAPP)[\w.]*\.exe"', run('tasklist', '/fi', f'pid eq {m[1]}', '/fo', 'csv', '/nh').strip(), re.I): return False
+    run('taskkill', '/f', '/pid', m[1]); return True
+
+
+def replace_old(port):
+    """Программа уже запущена. Та же версия: True. Другая: закрываем её и запускаемся вместо неё."""
+    def get(u, body=None, token=''):
+        q = urllib.request.Request(f'http://127.0.0.1:{port}/{u}', data=body, headers={'X-Token': token}); return urllib.request.urlopen(q, timeout=5).read().decode()
+    try:
+        p = json.loads(get('ping'))
+        if p.get('app') != 'EqualizerAPP': return False
+        if p.get('version') == VERSION: return True
+        token = re.search(r"TOKEN='(\w+)'", get(''))[1]
+        if json.loads(get('api/record_status', b'{}', token))['state'] in ('prepare', 'recording', 'analyse'): return True     # идёт запись: не мешаем
+        try: get('api/quit', b'{}', token)
+        except urllib.error.HTTPError:
+            if not stop_old(port): return True
+        for _ in range(40): time.sleep(.25); get('ping')
+    except (OSError, ValueError, TypeError, KeyError): pass
+    return False
+
+
 def main():
     if sys.argv[1:2] == ['--worker']: return engine.main(*sys.argv[2:5])
     ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=PORT); ap.add_argument('--config-dir', help='папка с копией конфига, для проверки'); ap.add_argument('--data', default=os.path.join(os.path.expanduser('~'), 'EqualizerAPP'))
     ap.add_argument('--no-browser', action='store_true'); a = ap.parse_args(); url = f'http://127.0.0.1:{a.port}/'
-    try:                                                          # уже запущено: просто открыть страницу
-        if json.load(urllib.request.urlopen(url + 'ping', timeout=1)).get('app') == 'EqualizerAPP': webbrowser.open(url); return
-    except (OSError, ValueError): pass
+    if replace_old(a.port):
+        if not a.no_browser: webbrowser.open(url)
+        return
     ThreadingHTTPServer.allow_reuse_address = False; ThreadingHTTPServer.daemon_threads = True
     try: srv = ThreadingHTTPServer(('127.0.0.1', a.port), BaseHTTPRequestHandler)
     except OSError: return fail(f'Порт {a.port} занят другой программой. Закрой её или перезагрузи компьютер.')
@@ -246,7 +337,7 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     if not a.no_browser: webbrowser.open(url)
     try:
-        while a.no_browser or time.monotonic() - app.seen < 300: time.sleep(1)     # страницу закрыли: через 5 минут выключаемся
+        while not app.quit and (a.no_browser or time.monotonic() - app.seen < 300): time.sleep(.5)     # страницу закрыли: через 5 минут выключаемся
     except KeyboardInterrupt: pass
     finally: srv.shutdown(); app.close()
 
