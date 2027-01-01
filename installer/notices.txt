@@ -1,0 +1,18 @@
+EqualizerAPP: чужие компоненты
+
+RNNoise plugin (rnnoise_stereo.dll), версия 1.22
+  Авторы: werman и участники проекта. Лицензия GPL-3.0, текст в файле GPL-3.0.txt.
+  Исходный код этой версии: https://github.com/werman/noise-suppression-for-voice/tree/v1.22
+
+LoudMax (LoudMax64.dll)
+  © Thomas Mundt, https://loudmax.blogspot.com
+  В установщик не входит: он скачивает плагин по ссылке автора. Раздавать LoudMax без разрешения автора нельзя.
+
+Microsoft Visual C++ Redistributable
+  В установщик не входит: скачивается с сайта Microsoft, если его нет на компьютере.
+
+Python, NumPy, PyInstaller
+  https://www.python.org, https://numpy.org, https://pyinstaller.org
+
+EqualizerAPO
+  Ставится отдельно: https://sourceforge.net/projects/equalizerapo/

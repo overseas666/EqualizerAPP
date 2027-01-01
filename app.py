@@ -5,13 +5,15 @@
 import argparse, glob, json, os, queue, re, secrets, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
-import apo, engine, mic
+import apo, engine, mic, update
 from engine import Problem
 
 HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 PORT, MAX_UPLOAD = 8317, 48000 * 8 * 300
 TOKEN = secrets.token_hex(16)
-VERSION = max(int(os.path.getmtime(os.path.join(HERE, f))) for f in ('web/index.html', 'app.py', 'engine.py', 'apo.py', 'mic.py') if os.path.exists(os.path.join(HERE, f)))
+FROZEN = getattr(sys, 'frozen', False)
+# по этому числу новая копия узнаёт, что уже запущена старая
+VERSION = int(os.path.getmtime(sys.executable)) if FROZEN else max(int(os.path.getmtime(os.path.join(HERE, f))) for f in ('web/index.html', 'app.py', 'engine.py', 'apo.py', 'mic.py', 'update.py') if os.path.exists(os.path.join(HERE, f)))
 
 
 class Engine:
@@ -19,7 +21,7 @@ class Engine:
     def __init__(self, plugins, tmp, log, tag): self.args, self.log, self.p, self.loaded, self.lock = [plugins, tmp, tag], log, None, None, threading.Lock()
 
     def start(self):
-        exe = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, os.path.abspath(__file__)]
+        exe = [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
         self.p = subprocess.Popen(exe + ['--worker'] + self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, encoding='utf-8', creationflags=0x08000000)
 
     def send(self, cmd, args):
@@ -83,7 +85,7 @@ class App:
         try: self.recovered = self.apo.ok and self.apo.recover()
         except Problem as e: self.start_error = str(e)
         self.engine = Pool(self.apo.plugins, self.tmp, self.log); self.presets_file = os.path.join(data, 'presets.json')
-        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.seen = time.monotonic(); self.busy = threading.Lock(); self.quit = False
+        self.rec = dict(state='idle'); self.stop = threading.Event(); self.texts = {}; self.nrec = 0; self.seen = time.monotonic(); self.busy = threading.Lock(); self.quit = False; self.polled = False; self.new = None
 
     def mic_name(self, guid):
         n = next((d['name'] for d in mic.devices() if d['guid'] == guid), None)
@@ -116,7 +118,7 @@ class App:
     def do_state(self):
         s = self.apo.status(); d = self.apo.plugins
         return dict(apo=s, test=self.test_config, mics=mic.devices(), noise=os.path.exists(os.path.join(d, engine.NOISE_DLL)), limiter=os.path.exists(os.path.join(d, engine.LIMIT_DLL)), plugins=d,
-                    presets=self.presets(), recovered=self.recovered, last=bool(self.recordings()), version=VERSION, fx={k: v[0] for k, v in engine.FX.items()}, tilt=dict(warm=engine.WARM, clear=engine.CLEAR), error=self.start_error or s['error'], backups=self.apo.backups)
+                    presets=self.presets(), recovered=self.recovered, last=bool(self.recordings()), version=VERSION, app=update.CURRENT, fx={k: v[0] for k, v in engine.FX.items()}, tilt=dict(warm=engine.WARM, clear=engine.CLEAR), error=self.start_error or s['error'], backups=self.apo.backups)
 
     def spawn(self, f):
         if not self.busy.acquire(blocking=False): raise Problem('Запись уже идёт')
@@ -241,6 +243,18 @@ class App:
 
     def do_delete(self, name): self.save_presets([q for q in self.presets() if q['name'] != name]); return self.presets()
     def do_ping(self): return dict(app='EqualizerAPP', version=VERSION)
+
+    # ---------- обновление ----------
+    def do_update_check(self):
+        """Есть ли на GitHub версия новее. Запуск из исходников не обновляется: там файлы меняют руками."""
+        self.new = update.latest() if FROZEN else None
+        return dict(new=self.new and self.new['version'], notes=self.new['notes'] if self.new else '', dev=not FROZEN)
+
+    def do_update(self):
+        self.idle()
+        if not self.new: raise Problem('Новой версии нет')
+        update.launch(update.download(self.new)); return dict(version=VERSION)     # дальше установщик сам закроет программу и откроет новую
+
     def do_quit(self): self.idle(); self.quit = True; return {}
 
     def close(self):
@@ -266,7 +280,7 @@ def handler(app, port):
             if self.headers.get('Host') not in hosts: return self.out(403, {})
             if self.path == '/':
                 return self.out(200, page, 'text/html; charset=utf-8')
-            if self.path == '/ping': return self.out(200, app.do_ping())
+            if self.path == '/ping': app.polled = True; return self.out(200, app.do_ping())
             if m := re.fullmatch(r'/audio/([abc]\d+)\.wav', self.path):
                 try:
                     with open(os.path.join(app.tmp, m[1] + '.wav'), 'rb') as f: return self.out(200, f.read(), 'audio/wav')
@@ -302,28 +316,47 @@ def stop_old(port):
     run('taskkill', '/f', '/pid', m[1]); return True
 
 
+def running(port):
+    """Ответ уже запущенной программы или None, если на порту её нет."""
+    try: p = json.loads(ask(port, 'ping'))
+    except (OSError, ValueError): return None
+    return p if isinstance(p, dict) and p.get('app') == 'EqualizerAPP' else None
+
+
+def ask(port, u, body=None, token=''):
+    q = urllib.request.Request(f'http://127.0.0.1:{port}/{u}', data=body, headers={'X-Token': token}); return urllib.request.urlopen(q, timeout=5).read().decode()
+
+
+def close_old(port):
+    """Просим запущенную программу закрыться. False: идёт запись, мешать нельзя."""
+    try:
+        token = re.search(r"TOKEN='(\w+)'", ask(port, ''))[1]
+        if json.loads(ask(port, 'api/record_status', b'{}', token))['state'] in ('prepare', 'recording', 'analyse'): return False
+        try: ask(port, 'api/quit', b'{}', token)
+        except urllib.error.HTTPError:
+            if not stop_old(port): return False
+        for _ in range(40): time.sleep(.25); ask(port, 'ping')
+    except (OSError, ValueError, TypeError, KeyError): pass
+    return True
+
+
 def replace_old(port):
     """Программа уже запущена. Та же версия: True. Другая: закрываем её и запускаемся вместо неё."""
-    def get(u, body=None, token=''):
-        q = urllib.request.Request(f'http://127.0.0.1:{port}/{u}', data=body, headers={'X-Token': token}); return urllib.request.urlopen(q, timeout=5).read().decode()
-    try:
-        p = json.loads(get('ping'))
-        if p.get('app') != 'EqualizerAPP': return False
-        if p.get('version') == VERSION: return True
-        token = re.search(r"TOKEN='(\w+)'", get(''))[1]
-        if json.loads(get('api/record_status', b'{}', token))['state'] in ('prepare', 'recording', 'analyse'): return True     # идёт запись: не мешаем
-        try: get('api/quit', b'{}', token)
-        except urllib.error.HTTPError:
-            if not stop_old(port): return True
-        for _ in range(40): time.sleep(.25); get('ping')
-    except (OSError, ValueError, TypeError, KeyError): pass
-    return False
+    p = running(port); return bool(p) and (p.get('version') == VERSION or not close_old(port))
 
 
 def main():
     if sys.argv[1:2] == ['--worker']: return engine.main(*sys.argv[2:5])
     ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=PORT); ap.add_argument('--config-dir', help='папка с копией конфига, для проверки'); ap.add_argument('--data', default=os.path.join(os.path.expanduser('~'), 'EqualizerAPP'))
-    ap.add_argument('--no-browser', action='store_true'); a = ap.parse_args(); url = f'http://127.0.0.1:{a.port}/'
+    ap.add_argument('--no-browser', action='store_true'); ap.add_argument('--updated', action='store_true', help='запуск сразу после обновления')
+    ap.add_argument('--quit', action='store_true', help='закрыть запущенную программу'); ap.add_argument('--uninstall', action='store_true', help='закрыть программу и убрать её из APO')
+    a = ap.parse_args(); url = f'http://127.0.0.1:{a.port}/'
+    if a.quit or a.uninstall:                                     # так программу вызывает установщик
+        ok = not running(a.port) or close_old(a.port); time.sleep(2)     # звуковым процессам нужно время, чтобы отпустить файлы
+        if a.uninstall and ok:
+            try: apo.Apo(a.data, a.config_dir).remove()
+            except (Problem, OSError): pass                       # в APO ничего нашего нет
+        sys.exit(0 if ok else 1)
     if replace_old(a.port):
         if not a.no_browser: webbrowser.open(url)
         return
@@ -335,7 +368,11 @@ def main():
     if sys.stderr is None: sys.stderr = app.log                   # запуск без консоли
     srv.RequestHandlerClass = handler(app, a.port)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    if not a.no_browser: webbrowser.open(url)
+    if a.updated:                                                 # старая страница ждёт нас и обновится сама, вторая вкладка не нужна
+        for _ in range(20):
+            if app.polled: break
+            time.sleep(.5)
+    if not a.no_browser and not app.polled: webbrowser.open(url)
     try:
         while not app.quit and (a.no_browser or time.monotonic() - app.seen < 300): time.sleep(.5)     # страницу закрыли: через 5 минут выключаемся
     except KeyboardInterrupt: pass

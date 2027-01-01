@@ -14,3 +14,8 @@ bypass.json
 .idea/
 Thumbs.db
 desktop.ini
+
+# Сборка
+build/
+dist/
+installer/cache/

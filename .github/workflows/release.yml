@@ -1,0 +1,38 @@
+# Выпуск новой версии: поднять CURRENT в update.py, поставить метку v1.2.3 и отправить её на GitHub.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: 1
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+      - run: pip install -r installer/requirements.txt
+      - name: Метка совпадает с версией программы
+        run: python -c "import os, update; assert os.environ['TAG'] == 'v' + update.CURRENT, 'tag and update.CURRENT differ'"
+      - run: python test_apo.py
+      - run: python test_update.py
+      - name: Inno Setup
+        shell: bash
+        run: |
+          curl -sSfL -o inno.exe https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+          echo "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732 *inno.exe" | sha256sum -c
+          powershell -Command "Start-Process ./inno.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER' -Wait"
+      - run: python installer/build.py
+      - name: Релиз
+        shell: bash
+        run: |
+          git fetch --depth=1 --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents:body)' "$TAG" > notes.txt
+          gh release create "$TAG" dist/EqualizerAPP-Setup.exe --title "$TAG" --notes-file notes.txt --verify-tag
