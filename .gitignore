@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Личные записи голоса и данные программы
+*.wav
+backups/
+bypass.json
+*.log
+
+.claude/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
